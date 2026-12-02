@@ -139,14 +139,59 @@ class Config:
     # which recordings to load:
     # "vixi" = the reading-study CSVs under data_root (default)
     # "physionet" = PhysioNet EEGMMIDB baseline runs, eyes open vs eyes closed.
-    dataset: Literal["vixi", "physionet"] = "vixi"
+    # "ssvep" = Tsinghua SSVEP benchmark (Wang et al., 2017): which flickering
+    #           target the participant looked at, one class per frequency in ssvep_freqs.
+    dataset: Literal["vixi", "physionet", "ssvep"] = "vixi"
     physionet_subjects: tuple = tuple(range(1, 110))
     # 88, 92 and 100 were recorded at a different sampling rate with shorter runs,
     # and 104 has faulty recordings
     physionet_excluded: tuple = (88, 92, 100, 104)
     physionet_path: str | None = os.path.join(SCRIPT_DIR, "physionet_data")
 
+    # SSVEP benchmark: S1.mat ... S35.mat, Freq_Phase.mat and 64-channels.loc in one folder
+    ssvep_path: str = os.path.join(SCRIPT_DIR, "ssvep_data")
+    ssvep_subjects: tuple = tuple(range(1, 36))
+    # target frequencies used as classes (Hz); each must be one of the 40 in Freq_Phase.mat
+    ssvep_freqs: tuple = (8.0, 10.0, 12.0, 15.0)
+    # delay between flicker onset and the visual response; 0.14 s is the value
+    # commonly used with this dataset
+    ssvep_latency_s: float = 0.14
+    # the .mat files store microvolts; this converts to volts like other datasets
+    ssvep_unit_scale: float = 1e-6
+    # baseline features: power at each target frequency and this many harmonics
+    ssvep_harmonics: int = 2
+
 CFG = Config()
+
+
+# Every window, trial or whole recording dropped while loading, and why.
+# get_dataset clears it, fills it, and saves it as removed_<mode>_<rate>hz.csv.
+REMOVED = []
+
+
+def _log_removed(recording, reason, paragraph=None, start_s=None, end_s=None,
+                 x=None, reject_v=None, detail=""):
+    """reason is one of:
+      amp_rejected      a channel went over reject_uv; with x given, the channels over are recorded
+      too_short         paragraph shorter than one window / min_trial_s
+      unlabelled        paragraph has no usable label (effort labels only)
+      no_time_range     paragraph has no timeRangeStart/timeRangeEnd
+      duplicate         window already cut for an earlier, overlapping paragraph
+      recording_skipped the whole recording was left out; detail holds the cause
+    start_s / end_s are seconds from the start of the recording."""
+    row = {"recording": recording, "paragraph": paragraph,
+           "start_s": None if start_s is None else round(start_s, 3),
+           "end_s": None if end_s is None else round(end_s, 3),
+           "reason": reason, "worst_channel": None, "peak_uv": None,
+           "channels_over": None, "detail": detail}
+    if x is not None and reject_v is not None:
+        names = list(CH_MAP.values())
+        peaks = np.abs(x).max(axis=1)
+        worst = int(np.argmax(peaks))
+        row["worst_channel"] = names[worst]
+        row["peak_uv"] = round(float(peaks[worst]) * 1e6, 1)
+        row["channels_over"] = ";".join(names[i] for i in np.where(peaks > reject_v)[0])
+    REMOVED.append(row)
 
 
 def resolve_out_dir(cfg: Config) -> str:
@@ -285,11 +330,13 @@ def find_subjects(cfg: Config):
         user_id = os.path.basename(user_dir).split("_")[0]
         if extract_participant_id(user_id) in cfg.excluded_subjects:
             print(f"  [audit] excluded subject {user_id} (see cfg.excluded_subjects)")
+            _log_removed(user_id, "recording_skipped", detail="in cfg.excluded_subjects")
             continue
 
         eeg_csvs = glob.glob(os.path.join(user_dir, "**", "*_EEG_rawEEGData.csv"), recursive=True)
         if not eeg_csvs:
             print(f"  [skip] {user_id}: no EEG csv found")
+            _log_removed(user_id, "recording_skipped", detail="no EEG csv found")
             continue
 
         # Pass A: check EEG csvs in same folder tree (same rec_dir) -- keep largest, drop smaller duplicates
@@ -314,6 +361,8 @@ def find_subjects(cfg: Config):
             ann_path = os.path.join(rec_dir, "annotations.json")
             if not os.path.exists(ann_path):
                 print(f"  [skip] {kept}: no annotations.json")
+                _log_removed(f"{user_id}::{os.path.basename(os.path.dirname(rec_dir))}",
+                             "recording_skipped", detail="no annotations.json")
                 continue
             all_entries.append((user_id, test_dir, rec_dir, kept, os.path.getsize(kept), ann_path))
 
@@ -349,12 +398,6 @@ def find_subjects(cfg: Config):
 
 
 # Session order
-#
-# Every participant read the documents as easy, hard, easy, hard in blocks of
-# four (which half of the document set came first was counterbalanced, the
-# difficulty order was not). So "hard" is also "later in the session", and a
-# model can score above chance by picking up session drift alone. The functions
-# below recover each recording's block so that can be tested.
 
 def recording_timestamp(eeg_csv):
     """Unix timestamp embedded in a recording's file name (..._U1567157659_EEG_...)."""
@@ -509,15 +552,18 @@ def paragraph_label(p, cfg: Config, doc_label: int, effort_cut):
 
 
 def load_subject(eeg_csv: str, ann_path: str, cfg: Config, doc_label: int, target_sfreq: float,
-                 effort_cut=None):
+                 effort_cut=None, rec_name=None):
     """Returns (Xs, ys, sfreq):
       windowed   -> Xs: list of (n_ch, win_n) arrays, one per window
       full_trial -> Xs: list of (n_ch, variable_T) arrays, one per paragraph
     ys holds one label per item: the document label for every item when
     label_source is "readability", the paragraph's own label when it is "effort".
     """
+    rec = rec_name or eeg_csv
     sig, ts, sfreq = _preprocess_raw(eeg_csv, cfg, target_sfreq)
     if sig is None:
+        _log_removed(rec, "recording_skipped",
+                     detail="preprocessing failed (missing columns or bad sampling rate)")
         return None, None, None
 
     with open(ann_path) as f:
@@ -536,8 +582,9 @@ def load_subject(eeg_csv: str, ann_path: str, cfg: Config, doc_label: int, targe
         win_n = int(round(cfg.window_s * sfreq))
         step_n = max(1, int(round(cfg.window_s * (1 - cfg.window_overlap) * sfreq)))
 
-        for p in paragraphs:
+        for i, p in enumerate(paragraphs):
             if "timeRangeStart" not in p or "timeRangeEnd" not in p:
+                _log_removed(rec, "no_time_range", paragraph=i)
                 continue
             rel_start_s = (p["timeRangeStart"] - t0) / 1000.0
             rel_end_s = (p["timeRangeEnd"] - t0) / 1000.0
@@ -545,16 +592,23 @@ def load_subject(eeg_csv: str, ann_path: str, cfg: Config, doc_label: int, targe
             end = min(n_samples - 1, int(round(rel_end_s * sfreq)))
             if end - start < win_n:
                 n_too_short += 1
+                _log_removed(rec, "too_short", paragraph=i, start_s=start / sfreq, end_s=end / sfreq,
+                             detail=f"{(end - start) / sfreq:.2f}s, window is {cfg.window_s}s")
                 continue
             label = paragraph_label(p, cfg, doc_label, effort_cut)
             if label is None:
                 n_unlabelled += 1
+                _log_removed(rec, "unlabelled", paragraph=i, start_s=start / sfreq, end_s=end / sfreq,
+                             detail=f"Effort={p.get('Effort')!r}")
                 continue
 
             for w0 in range(start, end - win_n + 1, step_n):
+                w_start_s, w_end_s = w0 / sfreq, (w0 + win_n) / sfreq
                 if cfg.drop_duplicate_windows:
                     if w0 in seen_starts:      # same stretch already cut for an earlier paragraph
                         n_duplicate += 1
+                        _log_removed(rec, "duplicate", paragraph=i, start_s=w_start_s, end_s=w_end_s,
+                                     detail="already cut for an earlier, overlapping paragraph")
                         continue
                     seen_starts.add(w0)
                 window = sig[:, w0:w0 + win_n]
@@ -562,14 +616,17 @@ def load_subject(eeg_csv: str, ann_path: str, cfg: Config, doc_label: int, targe
                     continue
                 if reject_v is not None and np.any(np.abs(window) > reject_v):
                     n_rejected += 1
+                    _log_removed(rec, "amp_rejected", paragraph=i, start_s=w_start_s, end_s=w_end_s,
+                                 x=window, reject_v=reject_v)
                     continue
                 Xs.append(window.astype(np.float32))
                 ys.append(label)
 
     else:  # full_trial
         min_n = int(round(cfg.min_trial_s * sfreq))
-        for p in paragraphs:
+        for i, p in enumerate(paragraphs):
             if "timeRangeStart" not in p or "timeRangeEnd" not in p:
+                _log_removed(rec, "no_time_range", paragraph=i)
                 continue
             rel_start_s = (p["timeRangeStart"] - t0) / 1000.0
             rel_end_s = (p["timeRangeEnd"] - t0) / 1000.0
@@ -577,15 +634,21 @@ def load_subject(eeg_csv: str, ann_path: str, cfg: Config, doc_label: int, targe
             end = min(n_samples - 1, int(round(rel_end_s * sfreq)))
             if end - start < min_n:
                 n_too_short += 1
+                _log_removed(rec, "too_short", paragraph=i, start_s=start / sfreq, end_s=end / sfreq,
+                             detail=f"{(end - start) / sfreq:.2f}s, minimum is {cfg.min_trial_s}s")
                 continue
             label = paragraph_label(p, cfg, doc_label, effort_cut)
             if label is None:
                 n_unlabelled += 1
+                _log_removed(rec, "unlabelled", paragraph=i, start_s=start / sfreq, end_s=end / sfreq,
+                             detail=f"Effort={p.get('Effort')!r}")
                 continue
 
             trial = sig[:, start:end]
             if reject_v is not None and np.any(np.abs(trial) > reject_v):
                 n_rejected += 1
+                _log_removed(rec, "amp_rejected", paragraph=i, start_s=start / sfreq, end_s=end / sfreq,
+                             x=trial, reject_v=reject_v)
                 continue
             Xs.append(trial.astype(np.float32))
             ys.append(label)
@@ -626,7 +689,7 @@ def effort_cuts(subjects):
     cuts = {}
     for pid, vals in sorted(ratings.items()):
         vals = np.asarray(vals, dtype=float)
-        candidates = sorted(set(vals.tolist()))[:-1]     # cutting at the top value leaves no "high"
+        candidates = sorted(set(vals.tolist()))[:-1] # cutting at the top value leaves no "high"
         if not candidates:
             print(f"  [effort] [warn] {pid}: every paragraph has the same rating; left out")
             continue
@@ -660,6 +723,7 @@ def build_dataset(cfg: Config, target_sfreq: float):
         key = resolve_label_key(user_id, test_name, fk_lookup, doc_fk_scores)
         if key is None:
             print(f"  [skip] {user_id}/{test_name}: no FK label in {cfg.labels_csv}")
+            _log_removed(f"{user_id}::{test_name}", "recording_skipped", detail="no FK label")
             continue
         doc_label = fk_lookup[key]
         label_note = f"label={doc_label}"
@@ -669,15 +733,19 @@ def build_dataset(cfg: Config, target_sfreq: float):
             label_note = "effort labels"
             if effort_cut is None:
                 print(f"  [skip] {user_id}/{test_name}: no usable Effort ratings for this participant")
+                _log_removed(f"{user_id}::{test_name}", "recording_skipped",
+                             detail="no usable Effort ratings for this participant")
                 continue
 
+        trial_id = f"{user_id}::{test_name}"
+        n_before = len(REMOVED)
         Xs, ys, sfreq = load_subject(eeg_csv, ann_path, cfg, doc_label, target_sfreq=target_sfreq,
-                                     effort_cut=effort_cut)
+                                     effort_cut=effort_cut, rec_name=trial_id)
+        n_removed = len(REMOVED) - n_before
         if Xs is None:
             print(f"  [skip] {user_id}/{test_name}: no usable data")
             continue
 
-        trial_id = f"{user_id}::{test_name}"
         X_parts.extend(Xs)
         y_parts.extend(ys.tolist())
         subj_groups.extend([user_id] * len(ys))
@@ -689,12 +757,13 @@ def build_dataset(cfg: Config, target_sfreq: float):
             n_times_seen.add(Xs[0].shape[1])
             print(f"  [ok]   {user_id}/{test_name}: {len(Xs):4d} windows, "
                   f"{Xs[0].shape[0]} ch, {Xs[0].shape[1]} samples, sfreq~{sfreq:.1f}Hz, "
-                  f"{label_note}, classes={np.bincount(ys, minlength=2)}")
+                  f"{label_note}, classes={np.bincount(ys, minlength=2)}, removed={n_removed}")
         else:
             durations_s = [x.shape[1] / sfreq for x in Xs]
             print(f"  [ok]   {user_id}/{test_name}: {len(Xs):3d} trials, "
                   f"{Xs[0].shape[0]} ch, durations {min(durations_s):.1f}-{max(durations_s):.1f}s, "
-                  f"sfreq~{sfreq:.1f}Hz, {label_note}, classes={np.bincount(ys, minlength=2)}")
+                  f"sfreq~{sfreq:.1f}Hz, {label_note}, classes={np.bincount(ys, minlength=2)}, "
+                  f"removed={n_removed}")
 
     if not X_parts:
         raise RuntimeError("No usable data across any subject.")
@@ -726,7 +795,7 @@ def build_dataset(cfg: Config, target_sfreq: float):
           f"({min(lengths)/mean_sfreq:.1f}-{max(lengths)/mean_sfreq:.1f}s)")
     return X_parts, y, subj_groups, trial_groups, mean_sfreq
 
-PHYSIONET_RUN_LABEL = {1: 0, 2: 1}   # run 1 = eyes open -> 0, run 2 = eyes closed -> 1
+PHYSIONET_RUN_LABEL = {1: 0, 2: 1} # run 1 = eyes open -> 0, run 2 = eyes closed -> 1
  
 CLASS_NAMES = {
     "vixi": ("easy", "hard"),
@@ -735,7 +804,23 @@ CLASS_NAMES = {
 PLOT_TITLE = {
     "vixi": "Document-difficulty decoding",
     "physionet": "Eyes open vs closed (PhysioNet)",
+    "ssvep": "SSVEP target frequency (Tsinghua benchmark)",
 }
+
+
+def class_names(cfg: Config) -> tuple:
+    if cfg.dataset == "ssvep":
+        return tuple(f"{f:g} Hz" for f in cfg.ssvep_freqs)
+    return CLASS_NAMES[cfg.dataset]
+
+
+def n_classes(cfg: Config) -> int:
+    return len(class_names(cfg))
+
+
+def chance_level(cfg: Config) -> float:
+    """Chance for balanced accuracy: 1 / number of classes."""
+    return 1.0 / n_classes(cfg)
  
 def _load_physionet_run(edf_path: str, cfg: Config, target_sfreq: float):
     """One EDF run -> (sig, sfreq) on the same 8 channels as the reading study."""
@@ -749,20 +834,22 @@ def _load_physionet_run(edf_path: str, cfg: Config, target_sfreq: float):
         print(f"  [skip] {name}: missing channels {missing}")
         return None, None
     raw.pick(chs)
-    raw.reorder_channels(chs)                   # same channel order as CH_MAP
+    raw.reorder_channels(chs) # same channel order as CH_MAP
     raw.set_montage("standard_1020", match_case=False, on_missing="warn")
  
     # EDF data from MNE is already in volts: no * 1e-6 here
     return _clean_raw(raw, cfg, target_sfreq, name)
  
  
-def _physionet_items(sig: np.ndarray, sfreq: float, cfg: Config):
-    """Cut one run the same way load_subject cuts a paragraph.
-    Returns (list of arrays, n_rejected)."""
+def _cut_items(sig: np.ndarray, sfreq: float, cfg: Config, rec=None):
+    """Cut one continuous single-class segment (a PhysioNet run or an SSVEP trial)
+    the same way load_subject cuts a paragraph. Returns (list of arrays, n_rejected)."""
     reject_v = cfg.reject_uv * 1e-6 if cfg.reject_uv else None
  
-    if cfg.data_mode == "full_trial":            # the whole one-minute run is one trial
+    if cfg.data_mode == "full_trial":            # the whole segment is one trial
         if reject_v is not None and np.any(np.abs(sig) > reject_v):
+            _log_removed(rec, "amp_rejected", start_s=0.0, end_s=sig.shape[1] / sfreq,
+                         x=sig, reject_v=reject_v)
             return [], 1
         return [sig.astype(np.float32)], 0
  
@@ -773,6 +860,8 @@ def _physionet_items(sig: np.ndarray, sfreq: float, cfg: Config):
         window = sig[:, w0:w0 + win_n]
         if reject_v is not None and np.any(np.abs(window) > reject_v):
             n_rejected += 1
+            _log_removed(rec, "amp_rejected", start_s=w0 / sfreq, end_s=(w0 + win_n) / sfreq,
+                         x=window, reject_v=reject_v)
             continue
         Xs.append(window.astype(np.float32))
     return Xs, n_rejected
@@ -798,6 +887,9 @@ def build_physionet_dataset(cfg: Config, target_sfreq: float):
             missing = [p for p in paths if not os.path.exists(p)]
             if missing:
                 print(f"  [skip] {sid}: not found {missing}")
+                for p in missing:
+                    _log_removed(f"{sid}::{os.path.basename(p)[4:7]}", "recording_skipped",
+                                 detail=f"file not found: {p}")
                 paths = [p for p in paths if os.path.exists(p)]
         else:
             try:
@@ -805,6 +897,7 @@ def build_physionet_dataset(cfg: Config, target_sfreq: float):
                                                 update_path=False)
             except Exception as e:
                 print(f"  [skip] {sid}: download/load failed ({e})")
+                _log_removed(sid, "recording_skipped", detail=f"download/load failed ({e})")
                 continue
  
         for edf_path in paths:
@@ -814,16 +907,18 @@ def build_physionet_dataset(cfg: Config, target_sfreq: float):
                 print(f"  [skip] {edf_path}: could not read run number")
                 continue
             label = PHYSIONET_RUN_LABEL[run]
+            trial_id = f"{sid}::R{run:02d}"
  
             sig, sfreq = _load_physionet_run(str(edf_path), cfg, target_sfreq)
             if sig is None:
+                _log_removed(trial_id, "recording_skipped",
+                             detail="preprocessing failed (missing channels or bad sampling rate)")
                 continue
-            Xs, n_rejected = _physionet_items(sig, sfreq, cfg)
+            Xs, n_rejected = _cut_items(sig, sfreq, cfg, rec=trial_id)
             if not Xs:
                 print(f"  [skip] {sid} run {run}: no usable data (amp_rejected={n_rejected})")
                 continue
  
-            trial_id = f"{sid}::R{run:02d}"
             X_parts.extend(Xs)
             y_parts.extend([label] * len(Xs))
             subj_groups.extend([sid] * len(Xs))
@@ -856,10 +951,194 @@ def build_physionet_dataset(cfg: Config, target_sfreq: float):
     return X_parts, y, subj_groups, trial_groups, mean_sfreq
  
  
+SSVEP_FS = 250.0            # sampling rate of the benchmark .mat files
+SSVEP_EPOCH_S = 6.0         # each epoch: 0.5 s before flicker, 5 s flicker, 0.5 s after
+SSVEP_ONSET_S = 0.5
+SSVEP_STIM_S = 5.0
+# channel order of the 64-channel cap, used only if 64-channels.loc is missing
+SSVEP_CHANNELS_64 = [
+    "FP1", "FPZ", "FP2", "AF3", "AF4", "F7", "F5", "F3", "F1", "FZ", "F2", "F4", "F6", "F8",
+    "FT7", "FC5", "FC3", "FC1", "FCZ", "FC2", "FC4", "FC6", "FT8", "T7", "C5", "C3", "C1",
+    "CZ", "C2", "C4", "C6", "T8", "M1", "TP7", "CP5", "CP3", "CP1", "CPZ", "CP2", "CP4",
+    "CP6", "TP8", "M2", "P7", "P5", "P3", "P1", "PZ", "P2", "P4", "P6", "P8", "PO7", "PO5",
+    "PO3", "POZ", "PO4", "PO6", "PO8", "CB1", "O1", "OZ", "O2", "CB2",
+]
+
+
+def _ssvep_channel_names(path: str) -> list:
+    loc = os.path.join(path, "64-channels.loc")
+    if os.path.exists(loc):
+        with open(loc) as f:
+            names = [line.split()[-1] for line in f if line.strip()]
+        if len(names) == 64:
+            return names
+        print(f"  [warn] {loc} lists {len(names)} channels, expected 64; using the built-in order")
+    else:
+        print(f"  [warn] {loc} not found; using the built-in channel order")
+    return SSVEP_CHANNELS_64
+
+
+def _ssvep_target_freqs(path: str) -> np.ndarray:
+    from scipy.io import loadmat
+    fp = os.path.join(path, "Freq_Phase.mat")
+    if not os.path.exists(fp):
+        raise FileNotFoundError(f"{fp} not found. It ships with the benchmark and maps "
+                                f"each of the 40 targets to its frequency.")
+    return np.ravel(loadmat(fp)["freqs"]).astype(float)
+
+
+def _load_ssvep_mat(path: str) -> np.ndarray:
+    """Returns the subject's data array, (64 channels, 1500 samples, 40 targets, 6 blocks)."""
+    from scipy.io import loadmat
+    try:
+        return loadmat(path)["data"]
+    except NotImplementedError: # MATLAB v7.3 file
+        import h5py
+        with h5py.File(path, "r") as f:
+            return np.array(f["data"]).transpose() # h5py reverses MATLAB's axis order
+
+
+def build_ssvep_dataset(cfg: Config, target_sfreq: float):
+    """Same return values as build_dataset. subj_groups = "S01",
+    trial_groups = "S01::B1::8Hz". Each trial is one 5 s flicker period, so every
+    trial holds a single class."""
+    names_upper = [n.upper() for n in _ssvep_channel_names(cfg.ssvep_path)]
+    chs = list(CH_MAP.values())
+    missing = [c for c in chs if c.upper() not in names_upper]
+    if missing:
+        raise ValueError(f"SSVEP cap has no {missing}")
+    ch_idx = [names_upper.index(c.upper()) for c in chs]
+
+    all_freqs = _ssvep_target_freqs(cfg.ssvep_path)
+    targets = []
+    for f in cfg.ssvep_freqs:
+        hits = np.where(np.isclose(all_freqs, f, atol=1e-3))[0]
+        if len(hits) != 1:
+            raise ValueError(f"{f} Hz is not one of the benchmark's target frequencies")
+        targets.append(int(hits[0]))
+    print(f"SSVEP benchmark: {len(cfg.ssvep_subjects)} subjects, classes "
+          f"{list(class_names(cfg))} (targets {[t + 1 for t in targets]} of 40)")
+
+    epoch_n = int(round(SSVEP_EPOCH_S * SSVEP_FS))
+    X_parts, y_parts, subj_groups, trial_groups = [], [], [], []
+    n_times_seen, sfreqs_seen = set(), []
+    checked_scale = False
+
+    for subj in cfg.ssvep_subjects:
+        sid = f"S{subj:02d}"
+        mat = os.path.join(cfg.ssvep_path, f"S{subj}.mat")
+        if not os.path.exists(mat):
+            print(f"  [skip] {sid}: not found {mat}")
+            _log_removed(sid, "recording_skipped", detail=f"file not found: {mat}")
+            continue
+        data = _load_ssvep_mat(mat)
+        if data.ndim != 4 or data.shape[0] != 64 or data.shape[1] != epoch_n:
+            print(f"  [skip] {sid}: unexpected data shape {data.shape}")
+            _log_removed(sid, "recording_skipped", detail=f"unexpected data shape {data.shape}")
+            continue
+        data = data[ch_idx].astype(np.float64) * cfg.ssvep_unit_scale   # (8, 1500, 40, blocks)
+
+        if not checked_scale:
+            # a typical EEG channel varies by roughly 5-100 microvolts
+            uv = float(np.median(data.std(axis=1))) * 1e6
+            print(f"  [scale] median channel std {uv:.1f} uV in {sid}")
+            if not 0.5 < uv < 500:
+                print("  [warn] that is far from normal EEG; check ssvep_unit_scale")
+            checked_scale = True
+
+        for b in range(data.shape[3]):
+            # all 40 epochs of a block laid end to end, so filtering and ICA see
+            # four minutes of signal instead of one 6 s epoch at a time
+            block = np.concatenate([data[:, :, k, b] for k in range(data.shape[2])], axis=1)
+            raw = mne.io.RawArray(block, mne.create_info(chs, SSVEP_FS, "eeg"), verbose=False)
+            raw.set_montage("standard_1020", match_case=False, on_missing="warn")
+            sig, sfreq = _clean_raw(raw, cfg, target_sfreq, f"{sid} block {b + 1}")
+            if sig is None:
+                _log_removed(f"{sid}::B{b + 1}", "recording_skipped",
+                             detail="preprocessing failed (bad sampling rate)")
+                continue
+
+            stim_n = int(round(SSVEP_STIM_S * sfreq))
+            for label, (k, f) in enumerate(zip(targets, cfg.ssvep_freqs)):
+                trial_id = f"{sid}::B{b + 1}::{f:g}Hz"
+                # flicker period only: the cue before it includes an eye movement
+                # toward the target, which differs between targets
+                start = int(round((k * SSVEP_EPOCH_S + SSVEP_ONSET_S + cfg.ssvep_latency_s) * sfreq))
+                Xs, n_rejected = _cut_items(sig[:, start:start + stim_n], sfreq, cfg, rec=trial_id)
+                if not Xs:
+                    continue
+                X_parts.extend(Xs)
+                y_parts.extend([label] * len(Xs))
+                subj_groups.extend([sid] * len(Xs))
+                trial_groups.extend([trial_id] * len(Xs))
+                sfreqs_seen.append(sfreq)
+                if cfg.data_mode == "windowed":
+                    n_times_seen.add(Xs[0].shape[1])
+        n_subj = int(np.sum(np.array(subj_groups) == sid)) if subj_groups else 0
+        print(f"  [ok]   {sid}: {n_subj} {'windows' if cfg.data_mode == 'windowed' else 'trials'}")
+
+    if not X_parts:
+        raise RuntimeError(f"No usable SSVEP data. Check ssvep_path ({cfg.ssvep_path}).")
+
+    y = np.array(y_parts, dtype=int)
+    subj_groups = np.array(subj_groups)
+    trial_groups = np.array(trial_groups)
+    mean_sfreq = float(np.mean(sfreqs_seen))
+    print(f"  [info] {len(np.unique(subj_groups))} subjects, {len(np.unique(trial_groups))} trials, "
+          f"classes={np.bincount(y, minlength=n_classes(cfg))}")
+
+    if cfg.data_mode == "windowed":
+        if len(n_times_seen) > 1:
+            nt = min(n_times_seen)
+            print(f"  [warn] mixed window lengths {sorted(n_times_seen)}; cropping all to {nt}")
+            X_parts = [x[:, :nt] for x in X_parts]
+        X = np.stack(X_parts).astype(np.float32)
+        print(f"  [info] windowed X shape: {X.shape}")
+        return X, y, subj_groups, trial_groups, mean_sfreq
+
+    return X_parts, y, subj_groups, trial_groups, mean_sfreq
+
+
+def save_removed(cfg: Config, target_sfreq: float, n_kept: int):
+    """Writes REMOVED to CSV and prints a count per reason."""
+    out_dir = resolve_out_dir(cfg)
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"removed_{cfg.data_mode}_{target_sfreq:.0f}hz.csv")
+    cols = ["recording", "paragraph", "start_s", "end_s", "reason",
+            "worst_channel", "peak_uv", "channels_over", "detail"]
+    df = pd.DataFrame(REMOVED, columns=cols)
+    df.to_csv(path, index=False)
+
+    unit = "windows" if cfg.data_mode == "windowed" else "trials"
+    print(f"\n  [removed] {n_kept} {unit} kept; removal log -> {path}")
+    if df.empty:
+        return
+    for reason, n in df["reason"].value_counts().items():
+        what = "recordings" if reason == "recording_skipped" else ("paragraphs" if reason in (
+            "too_short", "unlabelled", "no_time_range") else unit)
+        print(f"    {reason:<18} {n:6d} {what}")
+    amp = df[df["reason"] == "amp_rejected"]
+    if len(amp):
+        print("    amp_rejected, worst channel: " + ", ".join(
+            f"{ch} {n}" for ch, n in amp["worst_channel"].value_counts().items()))
+        print("    amp_rejected, most affected: " + ", ".join(
+            f"{r} {n}" for r, n in amp["recording"].value_counts().head(5).items()))
+
+
 def get_dataset(cfg: Config, target_sfreq: float):
-    if cfg.dataset == "physionet":
-        return build_physionet_dataset(cfg, target_sfreq)
-    return build_dataset(cfg, target_sfreq)
+    REMOVED.clear()
+    out = None
+    try:
+        if cfg.dataset == "physionet":
+            out = build_physionet_dataset(cfg, target_sfreq)
+        elif cfg.dataset == "ssvep":
+            out = build_ssvep_dataset(cfg, target_sfreq)
+        else:
+            out = build_dataset(cfg, target_sfreq)
+        return out
+    finally:
+        # saved even when loading fails
+        save_removed(cfg, target_sfreq, 0 if out is None else len(out[1]))
 
 def select_groups(subj_groups: np.ndarray, trial_groups: np.ndarray, cfg: Config) -> np.ndarray:
     return subj_groups if cfg.cv_level == "subject" else trial_groups
@@ -870,22 +1149,23 @@ def inner_val_split(groups_tr: np.ndarray, y_tr: np.ndarray, cfg: Config):
     Splits one fold's training data into fit / validation index arrays, by group,
     so that early stopping and best-weight selection never see the held-out test
     fold. Whole groups (subjects or trials, matching cfg.cv_level) go to one side
-    only. Retries with a different seed until the validation side has both classes.
+    only. Retries with a different seed until both sides have every class.
     """
+    k = n_classes(cfg)
     idx = np.arange(len(groups_tr))
     for attempt in range(50):
         gss = GroupShuffleSplit(n_splits=1, test_size=cfg.val_fraction,
                                 random_state=cfg.seed + attempt)
         fit_idx, val_idx = next(gss.split(idx, y_tr, groups_tr))
-        if len(np.unique(y_tr[val_idx])) == 2 and len(np.unique(y_tr[fit_idx])) == 2:
+        if len(np.unique(y_tr[val_idx])) == k and len(np.unique(y_tr[fit_idx])) == k:
             return fit_idx, val_idx
-    raise RuntimeError("Could not build a validation split containing both classes.")
+    raise RuntimeError("Could not build a validation split containing every class.")
 
 # Scoring and normalization helpers
 
 def safe_balanced_accuracy(y_true, y_pred):
-    """Mean of the two per-class recalls, so chance is 0.50 whatever the class
-    split. NaN when the held-out group has only one class (trial-level CV)."""
+    """Mean of the per-class recalls, so chance is 1 / number of classes whatever
+    the class split. NaN when the held-out group has only one class (trial-level CV)."""
     if len(np.unique(y_true)) < 2:
         return np.nan
     return balanced_accuracy_score(y_true, y_pred)
@@ -919,18 +1199,18 @@ def centre_per_recording(feats, trials):
     return out
 
 
-def print_vs_chance(name, res):
-    """One summary line: balanced accuracy across held-out groups against 0.50."""
+def print_vs_chance(name, res, chance=0.5):
+    """One summary line: balanced accuracy across held-out groups against chance."""
     if res is None or "balanced_accuracy" not in res.columns:
         return
     bal = res["balanced_accuracy"].dropna()
     if len(bal) == 0:
         return
     line = (f"  {name:8s} mean balanced acc = {bal.mean():.3f}   "
-            f"above 0.50: {(bal > 0.5).sum()} of {len(bal)}")
-    if len(bal) >= 6 and np.any(bal != 0.5):
+            f"above {chance:.2f}: {(bal > chance).sum()} of {len(bal)}")
+    if len(bal) >= 6 and np.any(bal != chance):
         from scipy.stats import wilcoxon
-        line += f"   Wilcoxon vs 0.50 p = {wilcoxon(bal - 0.5)[1]:.4f}"
+        line += f"   Wilcoxon vs {chance:.2f} p = {wilcoxon(bal - chance)[1]:.4f}"
     print(line)
 
 
@@ -1046,7 +1326,7 @@ def run_eegnet_cv(X, y, groups, cfg: Config, sfreq: float, subj=None):
         cw = compute_class_weight("balanced", classes=classes, y=ytr)
         class_weight = {int(c): float(w) for c, w in zip(classes, cw)}
 
-        model = EEGNet(nb_classes=2, Chans=n_ch, Samples=n_t,
+        model = EEGNet(nb_classes=n_classes(cfg), Chans=n_ch, Samples=n_t,
                        dropout_rate=cfg.dropout_rate, kern_len=kern_len,
                        l2_reg=cfg.l2_reg)
         model.compile(
@@ -1090,7 +1370,7 @@ def run_eegnet_cv(X, y, groups, cfg: Config, sfreq: float, subj=None):
 
     res = pd.DataFrame(rows)
     cm = confusion_matrix(np.concatenate(all_true), np.concatenate(all_pred),
-                          labels=[0, 1])
+                          labels=list(range(n_classes(cfg))))
     return res, cm
 
 # Baseline (band-power + logistic regression): works for ragged or
@@ -1108,6 +1388,29 @@ def bandpower_features(X, sfreq):
             row.append(np.log(psd[:, idx].mean(axis=1) + 1e-12))
         feats.append(np.concatenate(row))
     return np.asarray(feats)
+
+
+def ssvep_features(X, sfreq, freqs, n_harmonics=2):
+    """Log power at each target frequency and its harmonics, per channel.
+    The broad bands in bandpower_features cannot tell 8, 10 and 12 Hz apart,
+    since all three fall in the alpha band."""
+    refs = {}
+    feats = []
+    for trial in X:
+        n = trial.shape[1]
+        if n not in refs:
+            t = np.arange(n) / sfreq
+            refs[n] = np.stack([np.exp(-2j * np.pi * h * f * t)
+                                for f in freqs for h in range(1, n_harmonics + 1)], axis=1)
+        power = np.abs(trial @ refs[n]) ** 2 / n          # (channels, freqs x harmonics)
+        feats.append(np.log(power + 1e-30).T.ravel())
+    return np.asarray(feats)
+
+
+def baseline_features(X, sfreq, cfg: Config):
+    if cfg.dataset == "ssvep":
+        return ssvep_features(X, sfreq, cfg.ssvep_freqs, cfg.ssvep_harmonics)
+    return bandpower_features(X, sfreq)
 
 
 def run_baseline_cv(X, y, groups, sfreq, blocks=None, feats=None):
@@ -1175,8 +1478,6 @@ def run_time_control_cv(feats, y, groups, blocks):
     Two scores per split, both on the held-out subject:
       aligned = same blocks as training (time and difficulty agree)
       opposed = the other two blocks (time and difficulty disagree)
-
-    Scores are balanced accuracy, so chance is exactly 0.50.
     """
     outer = np.isin(blocks, [0, 3])
     inner = np.isin(blocks, [1, 2])
@@ -1234,7 +1535,7 @@ def get_chs_info(ch_names):
     ]
 
 
-def build_biot_model(chs_info, sfreq, n_times, repo_id):
+def build_biot_model(chs_info, sfreq, n_times, repo_id, n_outputs=2):
     """
     Loads InterpolatedBIOT with pretrained weights, adapted to the channel
     montage via spatial interpolation to BIOT's canonical (bipolar) layout.
@@ -1242,7 +1543,7 @@ def build_biot_model(chs_info, sfreq, n_times, repo_id):
     """
     try:
         model = InterpolatedBIOT.from_pretrained(
-            repo_id, chs_info=chs_info, n_outputs=2,
+            repo_id, chs_info=chs_info, n_outputs=n_outputs,
             n_times=n_times, sfreq=sfreq, strict=False,
         )
         print(f"  [biot] loaded pretrained weights from {repo_id}")
@@ -1280,7 +1581,8 @@ def run_biot_cv_windowed(X, y, groups, cfg: Config, sfreq: float, chs_info, subj
         Xval, yval = Xtr_all[val_idx], ytr_all[val_idx]
 
         torch.manual_seed(cfg.seed)
-        model = build_biot_model(chs_info, sfreq, n_times, cfg.biot_repo_id).to(device)
+        model = build_biot_model(chs_info, sfreq, n_times, cfg.biot_repo_id,
+                                 n_outputs=n_classes(cfg)).to(device)
 
         classes = np.unique(ytr)
         cw = compute_class_weight("balanced", classes=classes, y=ytr)
@@ -1371,7 +1673,7 @@ def run_biot_cv_windowed(X, y, groups, cfg: Config, sfreq: float, chs_info, subj
 
     res = pd.DataFrame(rows)
     cm = confusion_matrix(np.concatenate(all_true), np.concatenate(all_pred),
-                          labels=[0, 1])
+                          labels=list(range(n_classes(cfg))))
     return res, cm
 
 
@@ -1418,7 +1720,8 @@ def run_biot_cv_fulltrial(X, y, groups, cfg: Config, sfreq: float, chs_info, sub
         yval = ytr_all[val_idx]
 
         torch.manual_seed(cfg.seed)
-        model = build_biot_model(chs_info, sfreq, representative_n_times, cfg.biot_repo_id).to(device)
+        model = build_biot_model(chs_info, sfreq, representative_n_times, cfg.biot_repo_id,
+                                 n_outputs=n_classes(cfg)).to(device)
 
         classes = np.unique(ytr)
         cw = compute_class_weight("balanced", classes=classes, y=ytr)
@@ -1504,7 +1807,7 @@ def run_biot_cv_fulltrial(X, y, groups, cfg: Config, sfreq: float, chs_info, sub
 
     res = pd.DataFrame(rows)
     cm = confusion_matrix(np.concatenate(all_true), np.concatenate(all_pred),
-                          labels=[0, 1])
+                          labels=list(range(n_classes(cfg))))
     return res, cm
 
 # Outputs
@@ -1532,7 +1835,7 @@ def save_outputs(cfg: Config, base_res, base_cm=None,
     if biot_res is not None:
         biot_res.to_csv(os.path.join(out_dir, f"biot_{tag}_accuracy.csv"), index=False)
 
-    # per-group accuracy bar chart -- include whichever models actually ran
+    # per-group accuracy bar chart, include whichever models actually ran
     panels = [("Baseline", base_res, "#8172B2")]
     if eeg_res is not None:
         panels.append(("EEGNet", eeg_res, "#4C72B0"))
@@ -1549,7 +1852,7 @@ def save_outputs(cfg: Config, base_res, base_cm=None,
         res_aligned = res.set_index("group").reindex(order["group"]).reset_index()
         offset = (i - (n_panels - 1) / 2) * width
         ax.bar(x + offset, res_aligned["accuracy"], width=width, color=color, label=label)
-    ax.axhline(0.5, ls="--", c="grey", label="chance")
+    ax.axhline(chance_level(cfg), ls="--", c="grey", label="chance")
     ax.set_xticks(x)
     ax.set_xticklabels(order["group"], rotation=60, ha="right", fontsize=7)
     ax.set_ylabel(f"{cfg.cv_level}-level CV accuracy")
@@ -1562,14 +1865,15 @@ def save_outputs(cfg: Config, base_res, base_cm=None,
     plt.close(fig)
 
     def _plot_cm(cm, title, fname, cmap):
-        fig, ax = plt.subplots(figsize=(4, 4))
+        size = 4 + 0.5 * max(0, len(cm) - 2)
+        fig, ax = plt.subplots(figsize=(size, size))
         im = ax.imshow(cm, cmap=cmap)
         for (r, c), v in np.ndenumerate(cm):
             ax.text(c, r, str(v), ha="center", va="center",
                     color="white" if v > cm.max() / 2 else "black")
-        names = CLASS_NAMES[cfg.dataset]
-        ax.set_xticks([0, 1], names)
-        ax.set_yticks([0, 1], names)
+        names = class_names(cfg)
+        ax.set_xticks(range(len(names)), names)
+        ax.set_yticks(range(len(names)), names)
         ax.set_xlabel("predicted")
         ax.set_ylabel("true")
         ax.set_title(title)
@@ -1604,22 +1908,25 @@ def main(cfg: Config = None):
     print(f"CONFIG: data_mode={cfg.data_mode}  cv_level={cfg.cv_level}  labels={cfg.label_source}")
     print("=" * 64)
 
-    if cfg.dataset == "physionet":
+    if cfg.dataset in ("physionet", "ssvep"):
         if cfg.cv_level != "subject":
-            # every run is one class, so a held-out run would be a single-class test set
-            print("[warn] PhysioNet runs are single-class; switching cv_level to 'subject'.")
+            # every run/trial is one class, so a held-out one would be a single-class test set
+            print(f"[warn] {cfg.dataset} trials are single-class; switching cv_level to 'subject'.")
             cfg.cv_level = "subject"
         if cfg.baseline_recording_norm:
             # centring each run would subtract out the eyes-open/closed difference itself
             print("[warn] baseline_recording_norm removes the class difference here; disabling.")
             cfg.baseline_recording_norm = False
-        cfg.run_time_control = False # no session blocks in this dataset
+        cfg.run_time_control = False 
+    if cfg.dataset == "ssvep" and cfg.notch == 60.0:
+        print("[info] SSVEP benchmark was recorded on 50 Hz mains; notch set to 50 Hz.")
+        cfg.notch = 50.0
 
     if cfg.run_biot:
         preflight_chs = get_chs_info(list(CH_MAP.values()))
         preflight_n_times = int(round(cfg.window_s * cfg.biot_sfreq))
         build_biot_model(preflight_chs, cfg.biot_sfreq,
-                         preflight_n_times, cfg.biot_repo_id)
+                         preflight_n_times, cfg.biot_repo_id, n_outputs=n_classes(cfg))
         print("[preflight] BIOT pretrained weights load OK")
 
     block_of = {}
@@ -1652,7 +1959,7 @@ def main(cfg: Config = None):
         Xe, ye, subj_e, trial_e, sfreq_e = get_dataset(cfg, target_sfreq=cfg.target_sfreq)
         Xe, ye, subj_e, trial_e = _apply_smoke(Xe, ye, subj_e, trial_e)
         groups_e = select_groups(subj_e, trial_e, cfg)
-        print(f"\nDataset: X={Xe.shape}  classes={np.bincount(ye)}  "
+        print(f"\nDataset: X={Xe.shape}  classes={np.bincount(ye, minlength=n_classes(cfg))}  "
               f"{cfg.cv_level} groups={len(np.unique(groups_e))}  sfreq≈{sfreq_e:.1f} Hz")
 
         if cfg.run_eegnet:
@@ -1664,7 +1971,7 @@ def main(cfg: Config = None):
 
         use_blocks = cfg.run_time_control and cfg.cv_level == "subject"
         blocks_e = np.array([block_of.get(t, -1) for t in trial_e]) if use_blocks else None
-        feats_e = bandpower_features(Xe, sfreq_e)
+        feats_e = baseline_features(Xe, sfreq_e, cfg)
         if cfg.baseline_subject_norm:
             feats_e = standardize_per_subject(feats_e, subj_e, trial_e)
             print("\n  [norm] band-power features z-scored within each subject")
@@ -1692,8 +1999,6 @@ def main(cfg: Config = None):
             if n_unknown:
                 print(f"  [order] {n_unknown} of {len(blocks_e)} windows have no block and are left out")
             if cfg.label_source == "effort":
-                # Effort varies inside every block, so the opposed-blocks control does
-                # not apply; instead, check whether Effort itself drifts over the session.
                 print_block_breakdown(base_res, effort=True)
                 shares = [float(ye[blocks_e == b].mean()) if (blocks_e == b).any() else np.nan
                           for b in range(4)]
@@ -1739,9 +2044,9 @@ def main(cfg: Config = None):
                   f"± {biot_res['accuracy'].std():.3f}   "
                   f"mean macro-F1 = {biot_res['macro_f1'].mean():.3f}")
         print(f"  Chance ≈ {max(np.bincount(ye)) / len(ye):.3f} (majority class)")
-        print_vs_chance("EEGNet", eeg_res)
-        print_vs_chance("Baseline", base_res)
-        print_vs_chance("BIOT", biot_res)
+        print_vs_chance("EEGNet", eeg_res, chance_level(cfg))
+        print_vs_chance("Baseline", base_res, chance_level(cfg))
+        print_vs_chance("BIOT", biot_res, chance_level(cfg))
         if ctrl is not None:
             print(f"  Time control (baseline): aligned = {ctrl['aligned'].mean():.3f}   "
                   f"opposed = {ctrl['opposed'].mean():.3f}   (chance 0.500)")
@@ -1771,7 +2076,7 @@ def main(cfg: Config = None):
         print("\n" + "=" * 64)
         print(f"Baseline (band-power + logistic regression) — full-trial, leave-one-{cfg.cv_level}-out")
         print("=" * 64)
-        feats = bandpower_features(X, sfreq)
+        feats = baseline_features(X, sfreq, cfg)
         if cfg.baseline_subject_norm:
             feats = standardize_per_subject(feats, subj_g, trial_g)
             print("  [norm] band-power features z-scored within each subject")
@@ -1793,6 +2098,8 @@ def main(cfg: Config = None):
         print(f"  Baseline           mean acc = {base_res['accuracy'].mean():.3f} "
               f"± {base_res['accuracy'].std():.3f}")
         print(f"  Chance ≈ {max(np.bincount(y)) / len(y):.3f} (majority class)")
+        print_vs_chance("BIOT", biot_res, chance_level(cfg))
+        print_vs_chance("Baseline", base_res, chance_level(cfg))
 
         save_outputs(cfg, base_res, biot_res=biot_res, biot_cm=biot_cm)
 
@@ -1823,6 +2130,9 @@ if __name__ == "__main__":
     #    main(Config(data_mode="windowed", cv_level="subject", smoke=False,
     #             label_source="effort", deep_norm="subject"))
     # PhysioNet positive control (eyes open vs eyes closed):
-    main(Config(dataset="physionet", data_mode="windowed", cv_level="subject",
-        run_eegnet=True, run_biot=True, smoke=False, physionet_subjects=tuple(range(1, 31)),
-        out_dir_base="results_sub30"))
+    #   main(Config(dataset="physionet", data_mode="windowed", cv_level="subject",
+    #       run_eegnet=True, run_biot=False, smoke=True, physionet_subjects=tuple(range(1, 31)),
+    #       out_dir_base="results_sub30"))
+    # SSVEP positive control (4 target frequencies, chance 0.25):
+    main(Config(dataset="ssvep", data_mode="windowed", cv_level="subject",
+        window_s=2.0, run_eegnet=True, run_biot=True, smoke=False))
